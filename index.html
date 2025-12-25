@@ -1,0 +1,524 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { 
+  Play, 
+  Download, 
+  Type, 
+  Image as ImageIcon, 
+  Mic, 
+  Video, 
+  Loader2, 
+  FileText,
+  AlertCircle,
+  Clock,
+  CheckCircle2,
+  Settings,
+  Sparkles,
+  Zap,
+  Volume2,
+  Lock,
+  Unlock,
+  ArrowRight
+} from 'lucide-react';
+
+const apiKey = ""; // 執行環境會自動提供
+
+const App = () => {
+  // 安全鎖狀態
+  const [isAuthorized, setIsAuthorized] = useState(false);
+  const [inputPassword, setInputPassword] = useState("");
+  const [loginError, setLoginError] = useState(false);
+
+  // 原始平台狀態
+  const [text, setText] = useState("");
+  const [channelName, setChannelName] = useState("");
+  const [seriesTitle, setSeriesTitle] = useState("");
+  const [videoTopic, setVideoTopic] = useState("");
+  const [status, setStatus] = useState('idle'); // idle, generating, ready, exporting
+  const [audioUrl, setAudioUrl] = useState(null);
+  const [imageUrl, setImageUrl] = useState(null);
+  const [srtData, setSrtData] = useState([]); 
+  const [currentSubtitle, setCurrentSubtitle] = useState("");
+  const [errorMessage, setErrorMessage] = useState("");
+  const [voice, setVoice] = useState("Zephyr"); 
+
+  const mainCanvasRef = useRef(null); // 用於導出的隱藏畫布
+  const previewCanvasRef = useRef(null); // 用於即時預覽的畫布
+  const audioRef = useRef(null);
+  const recorderRef = useRef(null);
+
+  const voices = [
+    { id: "Zephyr", name: "活力敘事男聲", desc: "節奏感強，適合冒險故事" },
+    { id: "Fenrir", name: "霸氣史詩男聲", desc: "低沉渾厚，適合傳奇故事" },
+    { id: "Kore", name: "知性專業男聲", desc: "沈穩冷靜，適合科普懸疑" },
+    { id: "Puck", name: "搞怪趣味男聲", desc: "風格獨特，適合趣味短影音" },
+    { id: "Aoede", name: "溫柔治癒女聲", desc: "細膩動人，適合情感語錄" },
+    { id: "Leda", name: "優雅專業女聲", desc: "清晰明快，適合知識分享" }
+  ];
+
+  // 渲染配置 (統一預覽與導出的視覺標準)
+  const RENDER_CONFIG = {
+    width: 720,
+    height: 1280,
+    topicColor: "#ff0000",
+    topicFontSize: 72, 
+    channelFontSize: 48, 
+    seriesFontSize: 36, 
+    subtitleFontSize: 50, 
+    fontFamily: "'Zen Maru Gothic', 'PingFang TC', 'STHeitiTC-Light', 'Microsoft JhengHei', sans-serif"
+  };
+
+  // 處理登入
+  const handleLogin = (e) => {
+    e.preventDefault();
+    if (inputPassword === "handsomecheng888") {
+      setIsAuthorized(true);
+      setLoginError(false);
+    } else {
+      setLoginError(true);
+      setInputPassword("");
+    }
+  };
+
+  const fetchWithRetry = async (url, options, retries = 5, backoff = 1000) => {
+    try {
+      const response = await fetch(url, options);
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      return await response.json();
+    } catch (error) {
+      if (retries > 0) {
+        await new Promise(resolve => setTimeout(resolve, backoff));
+        return fetchWithRetry(url, options, retries - 1, backoff * 2);
+      }
+      throw error;
+    }
+  };
+
+  const pcmToWav = (pcmData, sampleRate) => {
+    const buffer = new ArrayBuffer(44 + pcmData.length * 2);
+    const view = new DataView(buffer);
+    const writeString = (offset, string) => {
+      for (let i = 0; i < string.length; i++) {
+        view.setUint8(offset + i, string.charCodeAt(i));
+      }
+    };
+    writeString(0, 'RIFF');
+    view.setUint32(4, 32 + pcmData.length * 2, true);
+    writeString(8, 'WAVE');
+    writeString(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeString(36, 'data');
+    view.setUint32(40, pcmData.length * 2, true);
+    let offset = 44;
+    for (let i = 0; i < pcmData.length; i++, offset += 2) {
+      view.setInt16(offset, pcmData[i], true);
+    }
+    return new Blob([buffer], { type: 'audio/wav' });
+  };
+
+  const getWrappedLines = (ctx, text, maxWidth) => {
+    const chars = text.split('');
+    const lines = [];
+    let currentLine = '';
+
+    for (let i = 0; i < chars.length; i++) {
+      const testLine = currentLine + chars[i];
+      const metrics = ctx.measureText(testLine);
+      if (metrics.width > maxWidth && i > 0) {
+        lines.push(currentLine);
+        currentLine = chars[i];
+      } else {
+        currentLine = testLine;
+      }
+    }
+    lines.push(currentLine);
+    return lines.slice(0, 2); 
+  };
+
+  const drawFrame = (ctx, img, currentTime) => {
+    const { width, height, topicColor, topicFontSize, channelFontSize, seriesFontSize, subtitleFontSize, fontFamily } = RENDER_CONFIG;
+    ctx.clearRect(0, 0, width, height);
+    if (img) {
+      ctx.drawImage(img, 0, 0, width, height);
+    } else {
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, width, height);
+    }
+    const gradient = ctx.createLinearGradient(0, 0, 0, 450);
+    gradient.addColorStop(0, 'rgba(0,0,0,0.85)');
+    gradient.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, width, 450);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    if (channelName) {
+      ctx.font = `bold ${channelFontSize}px ${fontFamily}`;
+      const textGrad = ctx.createLinearGradient(0, 50, 0, 90);
+      textGrad.addColorStop(0, '#FFF59D');
+      textGrad.addColorStop(1, '#FBC02D');
+      ctx.fillStyle = textGrad;
+      ctx.shadowColor = "rgba(0,0,0,0.8)";
+      ctx.shadowBlur = 6;
+      ctx.fillText(channelName, width / 2, 80);
+      ctx.shadowBlur = 0;
+    }
+    if (seriesTitle) {
+      ctx.font = `italic 500 ${seriesFontSize}px ${fontFamily}`;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.85)";
+      ctx.fillText(`— ${seriesTitle} —`, width / 2, 140);
+    }
+    if (videoTopic) {
+      let fontSize = topicFontSize;
+      ctx.font = `bold ${fontSize}px ${fontFamily}`;
+      let textWidth = ctx.measureText(videoTopic).width;
+      while (textWidth > width * 0.88 && fontSize > 20) {
+        fontSize -= 2;
+        ctx.font = `bold ${fontSize}px ${fontFamily}`;
+        textWidth = ctx.measureText(videoTopic).width;
+      }
+      ctx.fillStyle = topicColor;
+      ctx.strokeStyle = "rgba(0,0,0,0.85)";
+      ctx.lineWidth = 12;
+      ctx.strokeText(videoTopic, width / 2, 270);
+      ctx.fillText(videoTopic, width / 2, 270);
+    }
+    const activeLine = srtData.find(line => currentTime >= line.start && currentTime <= line.end);
+    if (activeLine) {
+      ctx.font = `bold ${subtitleFontSize}px ${fontFamily}`;
+      const lines = getWrappedLines(ctx, activeLine.content, width * 0.9);
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#000000";
+      ctx.lineWidth = 8;
+      ctx.shadowColor = "rgba(0,0,0,0.9)";
+      ctx.shadowBlur = 10;
+      const lineHeight = subtitleFontSize * 1.3;
+      const startY = height * 0.82 - ((lines.length - 1) * lineHeight) / 2;
+      lines.forEach((line, i) => {
+        const y = startY + (i * lineHeight);
+        ctx.strokeText(line, width / 2, y);
+        ctx.fillText(line, width / 2, y);
+      });
+      ctx.shadowBlur = 0;
+    }
+  };
+
+  const generateAssets = async () => {
+    if (!text.trim()) {
+      setErrorMessage("請輸入故事文本。");
+      return;
+    }
+    setStatus('generating');
+    setErrorMessage("");
+    try {
+      const ttsResponse = await fetchWithRetry(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: `STRICT INSTRUCTION: Use ONLY the chosen voice. NO character acting. Read the following text as a single professional narrator from start to finish: ${text}` }] }],
+            generationConfig: {
+              responseModalities: ["AUDIO"],
+              speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } }
+            }
+          })
+        }
+      );
+      const audioBase64 = ttsResponse.candidates[0].content.parts[0].inlineData.data;
+      const mimeType = ttsResponse.candidates[0].content.parts[0].inlineData.mimeType;
+      const sampleRate = parseInt(mimeType.match(/sample_rate=(\d+)/)?.[1] || "24000");
+      const binaryString = atob(audioBase64);
+      const pcmData = new Int16Array(binaryString.length / 2);
+      for (let i = 0; i < pcmData.length; i++) {
+        pcmData[i] = (binaryString.charCodeAt(i * 2 + 1) << 8) | binaryString.charCodeAt(i * 2);
+      }
+      const audioBlob = pcmToWav(pcmData, sampleRate);
+      setAudioUrl(URL.createObjectURL(audioBlob));
+
+      const styleAnalysis = await fetchWithRetry(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: `Topic: ${videoTopic}\nScript: ${text}` }] }],
+            systemInstruction: { parts: [{ text: "Determine a viral artistic style and visual scene description. Output ONLY a concise English visual prompt. STRICTLY NO TEXT, NO WORDS, NO LETTERS. Focus on 9:16 cinematic lighting and composition." }] }
+          })
+        }
+      );
+      const visualPrompt = styleAnalysis.candidates[0].content.parts[0].text;
+      const imageResponse = await fetchWithRetry(
+        `https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict?key=${apiKey}`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            instances: [{ prompt: `9:16 background, ${visualPrompt}, high quality, no text, clean image` }],
+            parameters: { sampleCount: 1 }
+          })
+        }
+      );
+      setImageUrl(`data:image/png;base64,${imageResponse.predictions[0].bytesBase64Encoded}`);
+
+      const duration = pcmData.length / sampleRate;
+      calculateSubtitles(text, duration);
+      setStatus('ready');
+    } catch (e) {
+      setErrorMessage("生成中斷，請稍後重試。");
+      setStatus('idle');
+    }
+  };
+
+  const calculateSubtitles = (fullText, totalDuration) => {
+    const lines = fullText.split(/[，。！？\n]/).filter(l => l.trim());
+    const totalChars = fullText.replace(/[\s，。！？]/g, '').length;
+    const timePerChar = totalChars > 0 ? totalDuration / totalChars : 0;
+    let currentTime = 0;
+    setSrtData(lines.map((content, i) => {
+      const duration = content.replace(/\s/g, '').length * timePerChar;
+      const start = currentTime;
+      currentTime += duration;
+      return { id: i + 1, content, start, end: currentTime, startTimeStr: formatSrtTime(start), endTimeStr: formatSrtTime(currentTime) };
+    }));
+  };
+
+  const formatSrtTime = (s) => {
+    const d = new Date(0); d.setSeconds(s);
+    return d.toISOString().substr(11, 8) + ',' + Math.floor((s % 1) * 1000).toString().padStart(3, '0');
+  };
+
+  useEffect(() => {
+    if (!imageUrl || !previewCanvasRef.current) return;
+    const ctx = previewCanvasRef.current.getContext('2d');
+    const img = new Image();
+    img.src = imageUrl;
+    img.onload = () => {
+      const renderPreview = () => {
+        const time = audioRef.current ? audioRef.current.currentTime : 0;
+        drawFrame(ctx, img, time);
+        requestAnimationFrame(renderPreview);
+      };
+      renderPreview();
+    };
+  }, [imageUrl, channelName, seriesTitle, videoTopic, srtData, isAuthorized]);
+
+  const exportVideo = async () => {
+    if (status === 'exporting') return;
+    setStatus('exporting');
+    const canvas = mainCanvasRef.current;
+    const ctx = canvas.getContext('2d');
+    const audio = audioRef.current;
+    canvas.width = RENDER_CONFIG.width;
+    canvas.height = RENDER_CONFIG.height;
+    const stream = canvas.captureStream(30);
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
+    const source = audioCtx.createMediaElementSource(audio);
+    const gainNode = audioCtx.createGain(); 
+    gainNode.gain.value = 1.0; 
+    const dest = audioCtx.createMediaStreamDestination();
+    source.connect(gainNode);
+    gainNode.connect(dest);
+    gainNode.connect(audioCtx.destination);
+    const combined = new MediaStream([...stream.getVideoTracks(), ...dest.stream.getAudioTracks()]);
+    const recorder = new MediaRecorder(combined, { 
+      mimeType: 'video/webm;codecs=vp9',
+      videoBitsPerSecond: 6000000,
+      audioBitsPerSecond: 192000
+    });
+    const chunks = [];
+    recorder.ondataavailable = e => chunks.push(e.data);
+    recorder.onstop = () => {
+      const blob = new Blob(chunks, { type: 'video/mp4' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${videoTopic || 'story'}.mp4`;
+      a.click();
+      setStatus('ready');
+      audioCtx.close();
+    };
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.src = imageUrl;
+    img.onload = () => {
+      audio.currentTime = 0;
+      audio.play();
+      recorder.start();
+      const draw = () => {
+        if (audio.ended || audio.paused) { recorder.stop(); return; }
+        drawFrame(ctx, img, audio.currentTime);
+        requestAnimationFrame(draw);
+      };
+      draw();
+    };
+  };
+
+  const downloadSrt = () => {
+    const blob = new Blob([srtData.map(l => `${l.id}\n${l.startTimeStr} --> ${l.endTimeStr}\n${l.content}`).join('\n\n')], { type: 'text/plain' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `subtitles.srt`;
+    a.click();
+  };
+
+  // 登入介面
+  if (!isAuthorized) {
+    return (
+      <div className="min-h-screen bg-slate-900 flex items-center justify-center p-4 font-sans text-white">
+        <style dangerouslySetInnerHTML={{ __html: `
+          @import url('https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@700;900&display=swap');
+          .login-card { background: rgba(30, 41, 59, 0.7); backdrop-filter: blur(20px); border: 1px solid rgba(255, 255, 255, 0.1); }
+          .animated-bg { background: linear-gradient(45deg, #1e293b, #334155, #1e1b4b); background-size: 400% 400%; animation: gradient 15s ease infinite; }
+          @keyframes gradient { 0% { background-position: 0% 50%; } 50% { background-position: 100% 50%; } 100% { background-position: 0% 50%; } }
+        `}} />
+        <div className="fixed inset-0 animated-bg -z-10" />
+        
+        <div className="max-w-md w-full login-card p-10 rounded-[3rem] shadow-2xl text-center">
+          <div className="mb-8 flex justify-center">
+            <div className="p-5 bg-indigo-600 rounded-3xl shadow-xl shadow-indigo-500/20">
+              <Lock className="w-10 h-10 text-white" />
+            </div>
+          </div>
+          
+          <h1 className="text-3xl font-black mb-2 tracking-tight" style={{ fontFamily: "'Zen Maru Gothic', sans-serif" }}>阿成的短影音工作室</h1>
+          <p className="text-slate-400 text-sm mb-8 tracking-widest uppercase">Cheng's Creative Studio</p>
+          
+          <form onSubmit={handleLogin} className="space-y-4">
+            <div className="relative">
+              <input 
+                type="password" 
+                value={inputPassword}
+                onChange={(e) => setInputPassword(e.target.value)}
+                className={`w-full bg-slate-800/50 border ${loginError ? 'border-red-500 ring-2 ring-red-500/20' : 'border-white/10 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/20'} p-4 rounded-2xl outline-none transition-all text-center tracking-[0.5em] font-black`}
+                placeholder="請輸入工作室密碼"
+                autoFocus
+              />
+            </div>
+            
+            {loginError && (
+              <div className="flex items-center justify-center gap-2 text-red-400 text-sm font-bold animate-bounce">
+                <AlertCircle className="w-4 h-4" /> 密碼錯誤，請重新嘗試
+              </div>
+            )}
+            
+            <button 
+              type="submit"
+              className="w-full bg-white text-slate-900 font-black py-4 rounded-2xl flex items-center justify-center gap-2 hover:bg-indigo-50 active:scale-95 transition-all shadow-xl"
+            >
+              進入工作室 <ArrowRight className="w-5 h-5" />
+            </button>
+          </form>
+          
+          <div className="mt-10 text-slate-500 text-xs tracking-widest italic">
+            © 2025 阿成的短影音工作室 - 版權所有
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 工作室主介面
+  return (
+    <div className="min-h-screen bg-slate-100 p-4 md:p-8 text-slate-900 font-sans">
+      <style dangerouslySetInnerHTML={{ __html: `
+        @import url('https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@400;500;700;900&family=Noto+Sans+TC:wght@400;700;900&display=swap');
+        body { font-family: 'Zen Maru Gothic', 'Noto Sans TC', sans-serif; }
+        .gold-text { background: linear-gradient(180deg, #FFF59D 0%, #FBC02D 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+        .canvas-container { box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.6); }
+        .custom-scrollbar::-webkit-scrollbar { width: 5px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
+      `}} />
+      
+      <div className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-8">
+        <div className="lg:col-span-7 space-y-6">
+          <div className="bg-white p-8 rounded-[2.5rem] shadow-sm border border-slate-200">
+            <div className="flex items-center justify-between mb-8">
+              <h1 className="text-3xl font-black flex items-center gap-3">
+                <div className="p-2 bg-indigo-600 rounded-xl shadow-lg shadow-indigo-200"><Unlock className="w-6 h-6 text-white" /></div>
+                阿成的短影音工作室
+              </h1>
+              <div className="px-4 py-1 bg-green-50 text-green-600 rounded-full text-xs font-bold border border-green-200 flex items-center gap-1">
+                <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse" /> 授權存取中
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
+              <div className="space-y-4">
+                <div>
+                  <label className="text-xs font-black text-slate-400 uppercase tracking-widest block mb-2">頻道設定</label>
+                  <input type="text" className="w-full p-4 border border-slate-200 rounded-2xl bg-slate-50 focus:ring-4 focus:ring-indigo-50 outline-none transition-all font-bold" placeholder="頻道名稱" value={channelName} onChange={e => setChannelName(e.target.value)} />
+                  <input type="text" className="w-full p-4 border border-slate-200 rounded-2xl bg-slate-50 focus:ring-4 focus:ring-indigo-50 outline-none mt-2 transition-all" placeholder="系列主題" value={seriesTitle} onChange={e => setSeriesTitle(e.target.value)} />
+                </div>
+                <div>
+                  <label className="text-xs font-black text-slate-400 uppercase tracking-widest block mb-2 underline decoration-indigo-400">配音聲線 (穩定鎖定單一人聲)</label>
+                  <select value={voice} onChange={e => setVoice(e.target.value)} className="w-full p-4 border border-slate-200 rounded-2xl bg-slate-50 outline-none font-bold text-slate-700">
+                    {voices.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="text-xs font-black text-slate-400 uppercase tracking-widest block mb-2 underline decoration-red-400 text-red-600">影片核心標題 (紅色圓體)</label>
+                <textarea className="w-full h-full p-4 border-2 border-indigo-100 rounded-2xl bg-indigo-50/20 focus:ring-4 focus:ring-indigo-50 outline-none font-black text-2xl text-red-600" placeholder="輸入標題..." value={videoTopic} onChange={e => setVideoTopic(e.target.value)} />
+              </div>
+            </div>
+
+            <div className="mb-8">
+              <label className="text-xs font-black text-slate-400 uppercase tracking-widest block mb-2 tracking-widest">故事腳本 (字幕將自動換行，最多兩行)</label>
+              <textarea className="w-full h-64 p-6 border border-slate-200 rounded-[2rem] bg-slate-50 focus:ring-4 focus:ring-indigo-50 outline-none resize-none leading-relaxed" placeholder="輸入您的故事..." value={text} onChange={e => setText(e.target.value)} />
+            </div>
+
+            <button onClick={generateAssets} disabled={status === 'generating'} className="w-full bg-slate-900 hover:bg-black text-white font-black py-5 rounded-3xl shadow-2xl transition-all flex items-center justify-center gap-3 text-lg disabled:bg-slate-300">
+              {status === 'generating' ? <><Loader2 className="w-6 h-6 animate-spin" /> 正在分析內容並製作...</> : <><Sparkles className="w-6 h-6 text-amber-400" /> 一鍵 AI 智能製作</>}
+            </button>
+          </div>
+        </div>
+
+        <div className="lg:col-span-5 lg:sticky lg:top-8 h-fit space-y-6">
+          <div className="bg-slate-950 rounded-[4rem] p-5 shadow-2xl aspect-[9/16] max-h-[80vh] mx-auto relative border-[14px] border-slate-900 ring-4 ring-slate-800/50 canvas-container overflow-hidden">
+             <canvas 
+              ref={previewCanvasRef} 
+              width={720} 
+              height={1280} 
+              className="w-full h-full rounded-[2.5rem] object-contain bg-black"
+            />
+            
+            <div className="absolute bottom-12 left-0 w-full flex justify-center px-8">
+              <div className="bg-black/50 backdrop-blur-xl rounded-full p-2 flex items-center gap-4 w-full border border-white/10">
+                <audio ref={audioRef} src={audioUrl} controls className="w-full h-8 opacity-70" />
+              </div>
+            </div>
+
+            {!imageUrl && status !== 'generating' && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-500 gap-4">
+                <ImageIcon className="w-20 h-20 opacity-10" />
+                <p className="font-black opacity-20">等待 AI 智能決策</p>
+              </div>
+            )}
+          </div>
+
+          {(status === 'ready' || status === 'exporting') && (
+            <div className="grid grid-cols-1 gap-4 px-4">
+              <button onClick={exportVideo} disabled={status === 'exporting'} className="w-full bg-indigo-600 text-white py-5 rounded-[2.5rem] flex items-center justify-center gap-3 hover:bg-indigo-700 transition-all shadow-xl shadow-indigo-200 group">
+                {status === 'exporting' ? <Loader2 className="w-6 h-6 animate-spin" /> : <Video className="w-6 h-6 group-hover:scale-110 transition-transform" />}
+                <span className="text-xl font-black tracking-widest">{status === 'exporting' ? '正在渲染全集影片...' : '下載全集影片 (MP4)'}</span>
+              </button>
+              <button onClick={downloadSrt} className="w-full bg-slate-800 text-white py-4 rounded-[2.5rem] flex items-center justify-center gap-3 hover:bg-slate-900 transition-all shadow-lg">
+                <FileText className="w-5 h-5 text-indigo-400" />
+                <span className="text-lg font-bold tracking-widest">下載 SRT 字幕</span>
+              </button>
+            </div>
+          )}
+          
+          <canvas ref={mainCanvasRef} className="hidden" />
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default App;
